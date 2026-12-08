@@ -351,6 +351,8 @@ class BilibiliSource internal constructor(
     override val id: String = BilibiliPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.bilibili")
     override val supportsDeferredMetadataRefresh: Boolean = false
+    override val supportsAutoplay: Boolean
+        get() = config.autoplayFavoriteCollectionId > 0L
 
     fun updateConfig(config: BilibiliConfig) {
         this.config = config
@@ -375,7 +377,7 @@ class BilibiliSource internal constructor(
             val rows = cached.rows.drop(pageOffset).take(limit)
             return UserResult.Success(
                 SearchResult(rows, id, cached.total) {
-                    hasMore = offset.toLong() + rows.size < cached.total
+                    hasMore = rows.isNotEmpty() && offset.toLong() + rows.size < cached.total
                 }
             )
         }
@@ -399,7 +401,7 @@ class BilibiliSource internal constructor(
             val rows = fullRows.drop(pageOffset).take(limit)
             UserResult.Success(
                 SearchResult(rows, id, total) {
-                    hasMore = offset.toLong() + rows.size < total
+                    hasMore = rows.isNotEmpty() && offset.toLong() + rows.size < total
                 }
             )
         } catch (e: CancellationException) {
@@ -509,7 +511,11 @@ class BilibiliSource internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (failure: Exception) {
-                throw playbackException(failure)
+                val mapped = playbackException(failure)
+                if (mapped is SourceRateLimitException || tracks.isEmpty()) {
+                    throw mapped
+                }
+                break
             }
             autoplayTracksFromFavoritePage(data).forEach { tracks.putIfAbsent(it.id, it) }
             page += 1
@@ -905,6 +911,9 @@ class BilibiliSource internal constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SourceRateLimitException) {
+                spiLastFailAtMs = clockMs()
+                throw e
             } catch (_: Exception) {
                 spiLastFailAtMs = clockMs()
             }
@@ -949,6 +958,9 @@ class BilibiliSource internal constructor(
                 false
             }
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: SourceRateLimitException) {
+            wbiLastFailAtMs = clockMs()
             throw e
         } catch (_: Exception) {
             wbiLastFailAtMs = clockMs()

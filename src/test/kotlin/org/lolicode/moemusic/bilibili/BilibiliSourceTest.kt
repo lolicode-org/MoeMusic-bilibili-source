@@ -10,6 +10,7 @@ import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.TrackUnavailableException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.SearchQuery
+import org.lolicode.moemusic.api.model.SearchResult
 import org.lolicode.moemusic.api.model.TrackInfo
 import java.net.CookieManager
 import java.net.CookiePolicy
@@ -310,6 +311,73 @@ class BilibiliSourceTest {
             assertIs<UserResult.Error>(source.search(SearchQuery("another query")))
             assertEquals(2, navCalls.get())
             assertEquals(3, searchCalls.get())
+        }
+    }
+
+    @Test
+    fun reportsSupportsAutoplayDynamicallyAndFailsFastOnSpiOrNavRateLimit() {
+        val spiCalls = AtomicInteger(0)
+        val navCalls = AtomicInteger(0)
+        val searchCalls = AtomicInteger(0)
+
+        withMockServer(
+            config = BilibiliConfig(autoplayFavoriteCollectionId = 0L),
+            handler = { path, _, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> {
+                        spiCalls.incrementAndGet()
+                        412 to "blocked"
+                    }
+                    "/x/web-interface/nav" -> {
+                        navCalls.incrementAndGet()
+                        200 to "{}"
+                    }
+                    "/x/web-interface/wbi/search/type" -> {
+                        searchCalls.incrementAndGet()
+                        200 to "{}"
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, _ ->
+            assertFalse(source.supportsAutoplay)
+            source.updateConfig(BilibiliConfig(autoplayFavoriteCollectionId = 999L))
+            assertTrue(source.supportsAutoplay)
+
+            val err = assertIs<UserResult.Error>(source.search(SearchQuery("test")))
+            assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), err.message)
+            assertEquals(1, spiCalls.get())
+            assertEquals(0, navCalls.get(), "412 on /spi must fail fast before /nav")
+            assertEquals(0, searchCalls.get(), "412 on /spi must fail fast before target search")
+        }
+    }
+
+    @Test
+    fun emptySearchPageReportsHasMoreFalseAndAutoplayPreservesEarlierPagesOnTransientFailure() {
+        withMockServer(
+            config = BilibiliConfig(autoplayFavoriteCollectionId = 777L),
+            handler = { path, query, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> 200 to """{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"""
+                    "/x/web-interface/nav" -> 200 to """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/${"a".repeat(32)}.png","sub_url":"https://i0.hdslb.com/bfs/wbi/${"b".repeat(32)}.png"}}}"""
+                    "/x/web-interface/wbi/search/type" -> 200 to """{"code":0,"data":{"numResults":1000,"result":[]}}"""
+                    "/x/v3/fav/resource/list" -> if (query.contains("pn=1")) {
+                        200 to """{"code":0,"data":{"has_more":true,"medias":[{"type":2,"bvid":"BV16JKGegE8t","title":"Fav 1","duration":120,"attr":0,"upper":{"mid":1,"name":"Up"},"ugc":{"first_cid":12345}}]}}"""
+                    } else {
+                        500 to "server error"
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, _ ->
+            val emptySearch = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("empty", offset = 200)))
+            val searchResult = emptySearch.value
+            assertTrue(searchResult.entries.isEmpty())
+            assertFalse(searchResult.hasMore, "empty upstream search page must not claim hasMore=true")
+
+            val tracks = source.getAutoplayTracks()
+            assertEquals(1, tracks.size, "transient error on page 2 should preserve page 1 tracks")
+            assertEquals("BV16JKGegE8t:12345", tracks.single().id)
         }
     }
 }
