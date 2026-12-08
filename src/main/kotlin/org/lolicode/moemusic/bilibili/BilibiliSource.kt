@@ -1,5 +1,6 @@
 package org.lolicode.moemusic.bilibili
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -65,6 +66,7 @@ private const val SELECTION_PREFIX = "video:"
 private const val BILIBILI_IDENTIFIER_PREFIX = "bilibili:"
 
 private const val WBI_KEY_TTL_MS = 6L * 60L * 60L * 1000L
+private const val WBI_FORCE_REFRESH_MIN_INTERVAL_MS = 10_000L
 private const val INIT_FAILURE_BACKOFF_MS = 30_000L
 private const val CST_OFFSET_MS = 8L * 60L * 60L * 1000L
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
@@ -323,6 +325,12 @@ class BilibiliSource internal constructor(
     @Volatile
     private var wbiLastFailAtMs: Long = 0L
 
+    @Volatile
+    private var wbiKeyGeneration: Long = 0L
+
+    @Volatile
+    private var wbiLastForceRefreshAtMs: Long = Long.MIN_VALUE
+
     private val spiMutex = Mutex()
     private val wbiMutex = Mutex()
     private val searchPaceMutex = Mutex()
@@ -394,6 +402,8 @@ class BilibiliSource internal constructor(
                     hasMore = offset.toLong() + rows.size < total
                 }
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             UserResult.Error(userMessage(failure, "error.moemusic.bilibili.search_failed"))
         }
@@ -411,6 +421,8 @@ class BilibiliSource internal constructor(
                 video.page(key.cid)?.let { page ->
                     IdentifierResolutionResult.Resolved(toTrack(video, page))
                 } ?: IdentifierResolutionResult.Blocked(trackNotFoundMessage())
+            } catch (e: CancellationException) {
+                throw e
             } catch (failure: Exception) {
                 IdentifierResolutionResult.Blocked(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
             }
@@ -427,6 +439,8 @@ class BilibiliSource internal constructor(
         return try {
             val video = fetchVideo(reference)
             selectVideo(video, reference.page, reference.cid)
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             IdentifierResolutionResult.Blocked(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
@@ -453,6 +467,8 @@ class BilibiliSource internal constructor(
                 is IdentifierResolutionResult.Blocked -> UserResult.Error(selected.message)
                 IdentifierResolutionResult.Pass -> UserResult.Success(null)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             UserResult.Error(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
@@ -463,6 +479,8 @@ class BilibiliSource internal constructor(
         return try {
             val video = fetchVideoByBvid(key.bvid)
             UserResult.Success(video.page(key.cid)?.let { toTrack(video, it) })
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             UserResult.Error(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
@@ -476,17 +494,23 @@ class BilibiliSource internal constructor(
             if (page > 1 && favoritePageDelayMs > 0L) {
                 delay(favoritePageDelayMs)
             }
-            val data = requestApi(
-                path = "/x/v3/fav/resource/list",
-                params = mapOf(
-                    "media_id" to collectionId.toString(),
-                    "pn" to page.toString(),
-                    "ps" to FAVORITE_PAGE_SIZE.toString(),
-                    "platform" to "web",
-                ),
-                referer = BILIBILI_WEB_BASE,
-                useWbi = false,
-            )
+            val data = try {
+                requestApi(
+                    path = "/x/v3/fav/resource/list",
+                    params = mapOf(
+                        "media_id" to collectionId.toString(),
+                        "pn" to page.toString(),
+                        "ps" to FAVORITE_PAGE_SIZE.toString(),
+                        "platform" to "web",
+                    ),
+                    referer = BILIBILI_WEB_BASE,
+                    useWbi = false,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (failure: Exception) {
+                throw playbackException(failure)
+            }
             autoplayTracksFromFavoritePage(data).forEach { tracks.putIfAbsent(it.id, it) }
             page += 1
         } while (data.flag("has_more") && page <= MAX_FAVORITE_PAGES)
@@ -499,6 +523,8 @@ class BilibiliSource internal constructor(
         // (e.g. autoplay favorite items) so paid/charging videos stay strictly filtered.
         val video = try {
             fetchVideoByBvid(key.bvid)
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             throw playbackException(failure)
         }
@@ -522,6 +548,8 @@ class BilibiliSource internal constructor(
                 referer = pageUrl(key.bvid, page.page),
                 useWbi = true,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (failure: Exception) {
             throw playbackException(failure)
         }
@@ -747,10 +775,17 @@ class BilibiliSource internal constructor(
         useWbi: Boolean,
     ): JsonObject {
         ensureAnonymousCookies()
+        if (useWbi && !isWbiKeyValid(clockMs())) {
+            refreshWbiKeys(force = false)
+        }
+        val keyGenerationUsed = wbiKeyGeneration
         return try {
             requestApiOnce(path, params, referer, useWbi)
         } catch (apiError: BilibiliApiException) {
-            if (useWbi && apiError.code in WBI_RETRY_ERROR_CODES && refreshWbiKeys(force = true)) {
+            if (useWbi &&
+                apiError.code in WBI_RETRY_ERROR_CODES &&
+                refreshWbiKeys(force = true, failedKeyGeneration = keyGenerationUsed)
+            ) {
                 requestApiOnce(path, params, referer, useWbi = true)
             } else {
                 throw apiError
@@ -868,16 +903,27 @@ class BilibiliSource internal constructor(
                 } else {
                     spiLastFailAtMs = clockMs()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 spiLastFailAtMs = clockMs()
             }
         }
     }
 
-    private suspend fun refreshWbiKeys(force: Boolean): Boolean = wbiMutex.withLock {
+    private suspend fun refreshWbiKeys(
+        force: Boolean,
+        failedKeyGeneration: Long? = null,
+    ): Boolean = wbiMutex.withLock {
         val now = clockMs()
+        if (force && failedKeyGeneration != null && wbiKeyGeneration != failedKeyGeneration && isWbiKeyValid(now)) {
+            return@withLock true
+        }
         if (!force && isWbiKeyValid(now)) return@withLock true
-        if (!force && wbiLastFailAtMs != 0L && now - wbiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
+        if (force && wbiLastForceRefreshAtMs != Long.MIN_VALUE && now - wbiLastForceRefreshAtMs < WBI_FORCE_REFRESH_MIN_INTERVAL_MS) {
+            return@withLock false
+        }
+        if (wbiLastFailAtMs != 0L && now - wbiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
             return@withLock false
         }
         return@withLock try {
@@ -893,11 +939,17 @@ class BilibiliSource internal constructor(
                 wbiFetchedAtMs = fetchedAt
                 wbiFetchedDayCst = cstEpochDay(fetchedAt)
                 wbiLastFailAtMs = 0L
+                wbiKeyGeneration += 1L
+                if (force) {
+                    wbiLastForceRefreshAtMs = fetchedAt
+                }
                 true
             } else {
                 wbiLastFailAtMs = clockMs()
                 false
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             wbiLastFailAtMs = clockMs()
             false
@@ -1104,5 +1156,8 @@ class BilibiliSource internal constructor(
             .build()
 
         fun encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
+            .replace("+", "%20")
+            .replace("*", "%2A")
+            .replace("%7E", "~")
     }
 }

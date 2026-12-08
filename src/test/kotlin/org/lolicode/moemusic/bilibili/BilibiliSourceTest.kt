@@ -30,6 +30,7 @@ class BilibiliSourceTest {
 
     private fun withMockServer(
         handler: (path: String, query: String, cookieHeader: String?, originHeader: String?) -> Pair<Int, String>,
+        config: BilibiliConfig = BilibiliConfig(),
         block: suspend (source: BilibiliSource, nowMs: AtomicLong) -> Unit,
     ) {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -50,7 +51,7 @@ class BilibiliSourceTest {
             val http = HttpClient.newBuilder().cookieHandler(cookieManager).build()
             val nowMs = AtomicLong(1_700_000_000_000L)
             val source = BilibiliSource(
-                initialConfig = BilibiliConfig(),
+                initialConfig = config,
                 http = http,
                 cookieManager = cookieManager,
                 apiBase = "http://127.0.0.1:${server.address.port}",
@@ -262,6 +263,53 @@ class BilibiliSourceTest {
             assertFailsWith<SourceRateLimitException> {
                 source.resolve(track)
             }
+        }
+    }
+
+    @Test
+    fun `autoplay json minus 412 throws SourceRateLimitException and force WBI refresh is debounced`() {
+        val navCalls = AtomicInteger(0)
+        val searchCalls = AtomicInteger(0)
+        val seenQueries = mutableListOf<String>()
+
+        withMockServer(
+            config = BilibiliConfig(autoplayFavoriteCollectionId = 999L),
+            handler = { path, query, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> 200 to """{"code":0,"data":{"b_3":"B3"}}"""
+                    "/x/web-interface/nav" -> {
+                        val call = navCalls.incrementAndGet()
+                        val ch = if (call == 1) "a" else "b"
+                        200 to """{"code":-101,"data":{"wbi_img":{
+                            "img_url":"https://i0.hdslb.com/bfs/wbi/${ch.repeat(32)}.png",
+                            "sub_url":"https://i0.hdslb.com/bfs/wbi/${"1".repeat(32)}.png"
+                        }}}"""
+                    }
+                    "/x/v3/fav/resource/list" -> 200 to """{"code":-412,"message":"request was banned"}"""
+                    "/x/web-interface/wbi/search/type" -> {
+                        seenQueries += query
+                        searchCalls.incrementAndGet()
+                        200 to """{"code":-403,"message":"forbidden"}"""
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, now ->
+            assertFailsWith<SourceRateLimitException> {
+                source.getAutoplayTracks()
+            }
+
+            // First -403 force-refreshes /nav once and retries once.
+            assertIs<UserResult.Error>(source.search(SearchQuery("bad apple ~mix")))
+            assertEquals(2, navCalls.get())
+            assertEquals(2, searchCalls.get())
+            assertTrue(seenQueries.first().contains("keyword=bad%20apple%20~mix"), "got: ${seenQueries.first()}")
+
+            // Second -403 within cooldown must not hammer /nav or retry.
+            now.addAndGet(1_000L)
+            assertIs<UserResult.Error>(source.search(SearchQuery("another query")))
+            assertEquals(2, navCalls.get())
+            assertEquals(3, searchCalls.get())
         }
     }
 }
