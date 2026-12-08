@@ -1,12 +1,71 @@
 package org.lolicode.moemusic.bilibili
 
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import org.lolicode.moemusic.api.IdentifierResolutionResult
+import org.lolicode.moemusic.api.LocalizedText
+import org.lolicode.moemusic.api.SourceRateLimitException
+import org.lolicode.moemusic.api.TrackUnavailableException
+import org.lolicode.moemusic.api.UserResult
+import org.lolicode.moemusic.api.model.SearchQuery
+import org.lolicode.moemusic.api.model.TrackInfo
+import java.net.CookieManager
+import java.net.CookiePolicy
+import java.net.InetSocketAddress
+import java.net.http.HttpClient
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class BilibiliSourceTest {
+
+    private fun withMockServer(
+        handler: (path: String, query: String, cookieHeader: String?, originHeader: String?) -> Pair<Int, String>,
+        block: suspend (source: BilibiliSource, nowMs: AtomicLong) -> Unit,
+    ) {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val query = exchange.requestURI.rawQuery.orEmpty()
+            val cookie = exchange.requestHeaders.getFirst("Cookie")
+            val origin = exchange.requestHeaders.getFirst("Origin")
+            val (status, body) = handler(path, query, cookie, origin)
+            val bytes = body.toByteArray(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val cookieManager = CookieManager().apply { setCookiePolicy(CookiePolicy.ACCEPT_ALL) }
+            val http = HttpClient.newBuilder().cookieHandler(cookieManager).build()
+            val nowMs = AtomicLong(1_700_000_000_000L)
+            val source = BilibiliSource(
+                initialConfig = BilibiliConfig(),
+                http = http,
+                cookieManager = cookieManager,
+                apiBase = "http://127.0.0.1:${server.address.port}",
+                clockMs = { nowMs.get() },
+                searchMinIntervalMs = 0L,
+                favoritePageDelayMs = 0L,
+            )
+            runBlocking {
+                block(source, nowMs)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test
     fun `track ids retain bvid and cid`() {
         val key = parseTrackId("BV16JKGegE8t:28346943818")
@@ -35,11 +94,34 @@ class BilibiliSourceTest {
     }
 
     @Test
-    fun `text and durations are normalized`() {
+    fun `text durations and deadline are normalized`() {
         assertEquals("A & B", cleanBilibiliText("<em class=\"keyword\">A</em> &amp; B"))
         assertEquals(3723000L, parseDurationMillis("1:02:03"))
         assertEquals(-1L, parseDurationMillis("unknown"))
         assertNull(parseTrackId("BV16JKGegE8t"))
+        assertEquals(
+            1_700_007_200_000L,
+            extractDeadlineEpochMs("https://xy.bilivideo.com/upgcxcode/a.m4s?deadline=1700007200&gen=playurlv2"),
+        )
+        assertNull(extractDeadlineEpochMs("https://xy.bilivideo.com/upgcxcode/a.m4s"))
+    }
+
+    @Test
+    fun `wbi signer filters disallowed characters and appends signature`() {
+        val signed = BilibiliWbiSigner.sign(
+            params = mapOf("keyword" to "a!b'c(d)e*f"),
+            imgKey = "7cd08494f3384850ae186e309954e806",
+            subKey = "4932caff0ff746eab6f01bf08b70ac45",
+            timestampSeconds = 1_700_000_000L,
+        )
+        assertEquals("abcdef", signed["keyword"])
+        assertEquals("1700000000", signed["wts"])
+        assertEquals(32, signed["w_rid"]?.length)
+    }
+
+    @Test
+    fun `source disables deferred metadata refresh`() {
+        assertFalse(BilibiliSource().supportsDeferredMetadataRefresh)
     }
 
     @Test
@@ -67,5 +149,119 @@ class BilibiliSourceTest {
         assertEquals(2, tracks.size)
         assertEquals(144000L, tracks.first { it.id == "BV18D3x6WEb2:40429357668" }.durationMs)
         assertEquals(-1L, tracks.first { it.id == "BV1pm411f7JY:2" }.durationMs)
+    }
+
+    @Test
+    fun `anonymous wbi buvid3 metadata cache and deadline work end to end`() {
+        val spiCalls = AtomicInteger(0)
+        val navCalls = AtomicInteger(0)
+        val viewCalls = AtomicInteger(0)
+        val searchCalls = AtomicInteger(0)
+        val playurlCalls = AtomicInteger(0)
+        val capturedCookies = mutableListOf<String>()
+        val capturedPlayQuery = mutableListOf<String>()
+        val capturedOrigins = mutableListOf<String>()
+
+        withMockServer({ path, query, cookie, origin ->
+            origin?.let { capturedOrigins += it }
+            when (path) {
+                "/x/frontend/finger/spi" -> {
+                    spiCalls.incrementAndGet()
+                    200 to """{"code":0,"data":{"b_3":"ANON-BUVID3","b_4":"ANON-BUVID4"}}"""
+                }
+                "/x/web-interface/nav" -> {
+                    navCalls.incrementAndGet()
+                    200 to """{"code":-101,"message":"未登录","data":{"wbi_img":{
+                        "img_url":"https://i0.hdslb.com/bfs/wbi/7cd08494f3384850ae186e309954e806.png",
+                        "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                    }}}"""
+                }
+                "/x/web-interface/wbi/search/type" -> {
+                    searchCalls.incrementAndGet()
+                    capturedCookies += cookie.orEmpty()
+                    assertTrue(query.contains("w_rid=") && query.contains("wts="))
+                    200 to """{"code":0,"data":{"numResults":1,"result":[{"bvid":"BV18D3x6WEb2","title":"Song","author":"Artist","mid":1,"duration":"2:24"}]}}"""
+                }
+                "/x/web-interface/view" -> {
+                    viewCalls.incrementAndGet()
+                    capturedCookies += cookie.orEmpty()
+                    200 to """{"code":0,"data":{
+                        "bvid":"BV18D3x6WEb2","title":"Song","pic":"https://i0.hdslb.com/a.jpg",
+                        "owner":{"mid":1,"name":"Artist"},"rights":{"pay":0},
+                        "pages":[{"cid":40429357668,"page":1,"part":"P1","duration":144}]
+                    }}"""
+                }
+                "/x/player/wbi/playurl" -> {
+                    playurlCalls.incrementAndGet()
+                    capturedPlayQuery += query
+                    capturedCookies += cookie.orEmpty()
+                    200 to """{"code":0,"data":{
+                        "is_preview":0,
+                        "volume":{"measured_i":-9.5},
+                        "dash":{"audio":[{"id":30280,"bandwidth":192000,"baseUrl":"https://upos.bilivideo.com/audio.m4s?deadline=1700007200"}]}
+                    }}"""
+                }
+                else -> 404 to """{"code":-404}"""
+            }
+        }) { source, _ ->
+            // 1. Search signs with WBI, initializes buvid3 once, and caches repeat query.
+            val search1 = assertIs<UserResult.Success<*>>(source.search(SearchQuery("Song", sourceId = source.id)))
+            val search2 = assertIs<UserResult.Success<*>>(source.search(SearchQuery("Song", sourceId = source.id)))
+            assertEquals(1, searchCalls.get(), "identical search within cache TTL should reuse cached page")
+            assertEquals(1, spiCalls.get())
+            assertEquals(1, navCalls.get())
+            assertTrue(search1.value != null && search2.value != null)
+
+            // 2. Submit via identifier populates bvid cache -> resolve() makes 0 extra /view calls.
+            val resolvedId = assertIs<IdentifierResolutionResult.Resolved>(
+                source.resolveIdentifier("BV18D3x6WEb2", null)
+            )
+            assertEquals(1, viewCalls.get())
+
+            val playback = source.resolve(resolvedId.track)
+            assertEquals(1, viewCalls.get(), "resolve() must reuse cached video metadata without calling /view again")
+            assertEquals(1, playurlCalls.get())
+            assertEquals(1_700_007_200_000L, playback.playback.expiresAtEpochMs)
+            assertTrue(capturedPlayQuery.single().contains("w_rid=") && capturedPlayQuery.single().contains("fnval=16"))
+            assertTrue(capturedCookies.all { it.contains("buvid3=ANON-BUVID3") })
+            assertTrue(capturedOrigins.all { it == "https://www.bilibili.com" })
+        }
+    }
+
+    @Test
+    fun `http 412 and preview streams are classified properly`() {
+        val mode = AtomicInteger(0)
+        withMockServer({ path, _, _, _ ->
+            when (path) {
+                "/x/frontend/finger/spi" -> 200 to """{"code":0,"data":{"b_3":"B3"}}"""
+                "/x/web-interface/nav" -> 200 to """{"code":-101,"data":{"wbi_img":{
+                    "img_url":"https://i0.hdslb.com/bfs/wbi/7cd08494f3384850ae186e309954e806.png",
+                    "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }}}"""
+                "/x/web-interface/wbi/search/type" -> 412 to """{"code":-412,"message":"blocked"}"""
+                "/x/web-interface/view" -> 200 to """{"code":0,"data":{
+                    "bvid":"BV18D3x6WEb2","title":"Preview","owner":{"mid":1,"name":"Artist"},
+                    "pages":[{"cid":123,"page":1,"part":"P1","duration":60}]
+                }}"""
+                "/x/player/wbi/playurl" -> when (mode.get()) {
+                    0 -> 200 to """{"code":0,"data":{"is_preview":1,"dash":{"audio":[{"id":30280,"bandwidth":192000,"baseUrl":"https://upos.bilivideo.com/preview.m4s"}]}}}"""
+                    else -> 412 to """{"code":-412,"message":"blocked"}"""
+                }
+                else -> 404 to "{}"
+            }
+        }) { source, _ ->
+            val searchError = assertIs<UserResult.Error>(source.search(SearchQuery("blocked")))
+            assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), searchError.message)
+
+            val track = TrackInfo("BV18D3x6WEb2:123", "Preview", emptyList(), 60_000L) { sourceId = source.id }
+            assertFailsWith<TrackUnavailableException> {
+                source.resolve(track)
+            }
+
+            mode.set(1)
+            assertFailsWith<SourceRateLimitException> {
+                source.resolve(track)
+            }
+        }
     }
 }

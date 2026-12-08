@@ -1,5 +1,10 @@
 package org.lolicode.moemusic.bilibili
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -25,8 +30,8 @@ import org.lolicode.moemusic.api.UserFacingException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.ArtistInfo
 import org.lolicode.moemusic.api.model.LoudnessInfo
-import org.lolicode.moemusic.api.model.PlaybackResource
 import org.lolicode.moemusic.api.model.PlaybackResolution
+import org.lolicode.moemusic.api.model.PlaybackResource
 import org.lolicode.moemusic.api.model.ResolvedTrackPatch
 import org.lolicode.moemusic.api.model.SearchQuery
 import org.lolicode.moemusic.api.model.SearchResult
@@ -35,6 +40,9 @@ import org.lolicode.moemusic.api.model.SelectionEntryKind
 import org.lolicode.moemusic.api.model.SelectionResolveResult
 import org.lolicode.moemusic.api.model.TrackInfo
 import java.io.IOException
+import java.net.CookieManager
+import java.net.CookiePolicy
+import java.net.HttpCookie
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -46,7 +54,7 @@ import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Locale
 
-private const val API_BASE = "https://api.bilibili.com"
+private const val DEFAULT_API_BASE = "https://api.bilibili.com"
 private const val BILIBILI_WEB_BASE = "https://www.bilibili.com"
 private const val SEARCH_PAGE_SIZE = 20
 private const val FAVORITE_PAGE_SIZE = 20
@@ -56,6 +64,18 @@ private const val TRACK_SEPARATOR = ":"
 private const val SELECTION_PREFIX = "video:"
 private const val BILIBILI_IDENTIFIER_PREFIX = "bilibili:"
 
+private const val WBI_KEY_TTL_MS = 6L * 60L * 60L * 1000L
+private const val INIT_FAILURE_BACKOFF_MS = 30_000L
+private const val CST_OFFSET_MS = 8L * 60L * 60L * 1000L
+private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
+private const val VIDEO_CACHE_MAX_ENTRIES = 256
+private const val VIDEO_CACHE_TTL_MS = 30L * 60L * 1000L
+private const val SEARCH_CACHE_MAX_ENTRIES = 64
+private const val SEARCH_CACHE_TTL_MS = 3L * 60L * 1000L
+private const val DEFAULT_SEARCH_MIN_INTERVAL_MS = 1_500L
+private const val DEFAULT_FAVORITE_PAGE_DELAY_MS = 400L
+
+private val WBI_RETRY_ERROR_CODES = setOf(-352, -403)
 private val JSON = Json { isLenient = true }
 private val BVID_PATTERN = Regex("BV[0-9A-Za-z]{10}")
 private val TRACK_ID_PATTERN = Regex("(BV[0-9A-Za-z]{10}):([1-9][0-9]*)")
@@ -84,6 +104,13 @@ internal fun canonicalTrackId(bvid: String, cid: Long): String = "$bvid$TRACK_SE
 internal fun parseTrackId(value: String): BilibiliTrackKey? {
     val match = TRACK_ID_PATTERN.matchEntire(value.trim()) ?: return null
     return match.groupValues[2].toLongOrNull()?.let { cid -> BilibiliTrackKey(match.groupValues[1], cid) }
+}
+
+internal fun extractDeadlineEpochMs(url: String): Long? {
+    val uri = runCatching { URI(url) }.getOrNull() ?: return null
+    val query = parseQuery(uri.rawQuery)
+    val deadlineSeconds = query["deadline"]?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+    return runCatching { Math.multiplyExact(deadlineSeconds, 1_000L) }.getOrNull()
 }
 
 internal fun parseDurationMillis(value: String?): Long {
@@ -194,6 +221,23 @@ private data class BilibiliVideo(
     val pages: List<BilibiliPage>,
 )
 
+private data class CachedVideoEntry(
+    val video: BilibiliVideo,
+    val expiresAtMs: Long,
+)
+
+private data class SearchCacheKey(
+    val keyword: String,
+    val page: Long,
+    val limit: Int,
+)
+
+private data class CachedSearchPage(
+    val rows: List<SelectionEntry>,
+    val total: Int,
+    val expiresAtMs: Long,
+)
+
 private class BilibiliApiException(
     val code: Int,
     val detail: String,
@@ -201,17 +245,104 @@ private class BilibiliApiException(
 
 private class BilibiliBadResponseException(cause: Throwable) : RuntimeException(cause)
 
-/** Anonymous Bilibili source. It intentionally has no cookie, login, paid-video, or DRM path. */
-class BilibiliSource(
-    initialConfig: BilibiliConfig = BilibiliConfig(),
-    private val http: HttpClient = defaultHttpClient(),
+/**
+ * Anonymous Bilibili source. It intentionally has no login, account cookie, paid-video, or DRM path;
+ * it uses only ephemeral anonymous session cookies (`buvid3`/`b_nut`) and anonymous WBI keys.
+ */
+class BilibiliSource internal constructor(
+    initialConfig: BilibiliConfig,
+    private val http: HttpClient,
+    private val cookieManager: CookieManager?,
+    private val apiBase: String,
+    private val clockMs: () -> Long,
+    private val searchMinIntervalMs: Long,
+    private val favoritePageDelayMs: Long,
 ) : SearchableMusicSource, IdentifierResolvableMusicSource {
+
+    constructor(initialConfig: BilibiliConfig = BilibiliConfig()) : this(
+        initialConfig = initialConfig,
+        cookieManager = newCookieManager(),
+    )
+
+    private constructor(
+        initialConfig: BilibiliConfig,
+        cookieManager: CookieManager,
+    ) : this(
+        initialConfig = initialConfig,
+        http = defaultHttpClient(cookieManager),
+        cookieManager = cookieManager,
+        apiBase = DEFAULT_API_BASE,
+        clockMs = System::currentTimeMillis,
+        searchMinIntervalMs = DEFAULT_SEARCH_MIN_INTERVAL_MS,
+        favoritePageDelayMs = DEFAULT_FAVORITE_PAGE_DELAY_MS,
+    )
+
+    constructor(
+        initialConfig: BilibiliConfig = BilibiliConfig(),
+        http: HttpClient,
+    ) : this(
+        initialConfig = initialConfig,
+        http = http,
+        cookieManager = http.cookieHandler().orElse(null) as? CookieManager,
+        apiBase = DEFAULT_API_BASE,
+        clockMs = System::currentTimeMillis,
+        searchMinIntervalMs = DEFAULT_SEARCH_MIN_INTERVAL_MS,
+        favoritePageDelayMs = DEFAULT_FAVORITE_PAGE_DELAY_MS,
+    )
 
     @Volatile
     private var config: BilibiliConfig = initialConfig
 
+    private val cookieBaseUri: URI = URI.create(apiBase)
+    private val cookieDomain: String = cookieBaseUri.host.let { host ->
+        if (host.equals("bilibili.com", ignoreCase = true) || host.endsWith(".bilibili.com", ignoreCase = true)) {
+            ".bilibili.com"
+        } else {
+            host
+        }
+    }
+
+    @Volatile
+    private var spiInitialized: Boolean = false
+
+    @Volatile
+    private var spiLastFailAtMs: Long = 0L
+
+    @Volatile
+    private var wbiImgKey: String? = null
+
+    @Volatile
+    private var wbiSubKey: String? = null
+
+    @Volatile
+    private var wbiFetchedAtMs: Long = 0L
+
+    @Volatile
+    private var wbiFetchedDayCst: Long = Long.MIN_VALUE
+
+    @Volatile
+    private var wbiLastFailAtMs: Long = 0L
+
+    private val spiMutex = Mutex()
+    private val wbiMutex = Mutex()
+    private val searchPaceMutex = Mutex()
+    private var nextAllowedSearchAtMs: Long = 0L
+
+    private val videoCacheLock = Any()
+    private val videoCache = object : LinkedHashMap<String, CachedVideoEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedVideoEntry>?): Boolean =
+            size > VIDEO_CACHE_MAX_ENTRIES
+    }
+
+    private val searchCacheLock = Any()
+    private val searchCache = object : LinkedHashMap<SearchCacheKey, CachedSearchPage>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchCacheKey, CachedSearchPage>?): Boolean =
+            size > SEARCH_CACHE_MAX_ENTRIES
+    }
+
     override val id: String = BilibiliPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.bilibili")
+    override val supportsDeferredMetadataRefresh: Boolean = false
 
     fun updateConfig(config: BilibiliConfig) {
         this.config = config
@@ -226,21 +357,38 @@ class BilibiliSource(
         val offset = query.offset.coerceAtLeast(0)
         val page = offset.toLong() / limit + 1
         val pageOffset = offset % limit
+        val cacheKey = SearchCacheKey(
+            keyword = text.lowercase(Locale.ROOT),
+            page = page,
+            limit = limit,
+        )
+
+        getCachedSearchPage(cacheKey)?.let { cached ->
+            val rows = cached.rows.drop(pageOffset).take(limit)
+            return UserResult.Success(
+                SearchResult(rows, id, cached.total) {
+                    hasMore = offset.toLong() + rows.size < cached.total
+                }
+            )
+        }
+
         return try {
+            paceSearchRequest()
             val data = requestApi(
-                "/x/web-interface/wbi/search/type",
-                mapOf(
+                path = "/x/web-interface/wbi/search/type",
+                params = mapOf(
                     "search_type" to "video",
                     "keyword" to text,
                     "page" to page.toString(),
                     "page_size" to limit.toString(),
                 ),
-                BILIBILI_WEB_BASE,
+                referer = BILIBILI_WEB_BASE,
+                useWbi = true,
             )
-            val rows = (data["result"] as? JsonArray).orEmpty().mapNotNull(::searchEntry)
-                .drop(pageOffset)
-                .take(limit)
-            val total = data.long("numResults")?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: rows.size
+            val fullRows = (data["result"] as? JsonArray).orEmpty().mapNotNull(::searchEntry)
+            val total = data.long("numResults")?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: fullRows.size
+            cacheSearchPage(cacheKey, fullRows, total)
+            val rows = fullRows.drop(pageOffset).take(limit)
             UserResult.Success(
                 SearchResult(rows, id, total) {
                     hasMore = offset.toLong() + rows.size < total
@@ -325,15 +473,19 @@ class BilibiliSource(
         val tracks = linkedMapOf<String, TrackInfo>()
         var page = 1
         do {
+            if (page > 1 && favoritePageDelayMs > 0L) {
+                delay(favoritePageDelayMs)
+            }
             val data = requestApi(
-                "/x/v3/fav/resource/list",
-                mapOf(
+                path = "/x/v3/fav/resource/list",
+                params = mapOf(
                     "media_id" to collectionId.toString(),
                     "pn" to page.toString(),
                     "ps" to FAVORITE_PAGE_SIZE.toString(),
                     "platform" to "web",
                 ),
-                BILIBILI_WEB_BASE,
+                referer = BILIBILI_WEB_BASE,
+                useWbi = false,
             )
             autoplayTracksFromFavoritePage(data).forEach { tracks.putIfAbsent(it.id, it) }
             page += 1
@@ -343,6 +495,8 @@ class BilibiliSource(
 
     override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
         val key = parseTrackId(track.id) ?: throw SourceFormatException()
+        // Reuse cached metadata from recent submit/lookup; only hit /view on cache miss
+        // (e.g. autoplay favorite items) so paid/charging videos stay strictly filtered.
         val video = try {
             fetchVideoByBvid(key.bvid)
         } catch (failure: Exception) {
@@ -353,29 +507,36 @@ class BilibiliSource(
 
         val playData = try {
             requestApi(
-                "/x/player/playurl",
-                mapOf(
+                path = "/x/player/wbi/playurl",
+                params = mapOf(
                     "bvid" to key.bvid,
                     "cid" to key.cid.toString(),
-                    "qn" to "127",
-                    "fnval" to "4048",
+                    "qn" to "80",
+                    "fnval" to "16",
                     "fnver" to "0",
-                    "fourk" to "1",
+                    "otype" to "json",
+                    "platform" to "web",
                     "try_look" to "1",
                     "voice_balance" to "1",
                 ),
-                pageUrl(key.bvid, page.page),
+                referer = pageUrl(key.bvid, page.page),
+                useWbi = true,
             )
         } catch (failure: Exception) {
             throw playbackException(failure)
         }
-        val audio = selectAudio(playData) ?: throw TrackUnavailableException(noStreamMessage())
-        val audioUrl = mediaUrl(audio)
+        if (playData.flag("is_preview")) {
+            throw TrackUnavailableException(paidMessage())
+        }
+        val audioUrl = selectAudio(playData)?.let(::mediaUrl)
+            ?: selectDurlMediaUrl(playData)
             ?: throw TrackUnavailableException(noStreamMessage())
         val loudness = loudnessFrom(playData)
+        val deadlineEpochMs = extractDeadlineEpochMs(audioUrl)
         return PlaybackResolution(
             PlaybackResource(audioUrl) {
                 headers = playbackHeaders(pageUrl(key.bvid, page.page))
+                expiresAtEpochMs = deadlineEpochMs
             }
         ) {
             loudness?.let { value ->
@@ -470,19 +631,80 @@ class BilibiliSource(
         }
     }
 
-    private fun fetchVideo(reference: BilibiliVideoReference): BilibiliVideo = when {
+    private suspend fun fetchVideo(reference: BilibiliVideoReference): BilibiliVideo = when {
         reference.bvid != null -> fetchVideoByBvid(reference.bvid)
         reference.aid != null -> fetchVideoByAid(reference.aid)
         else -> throw BilibiliBadResponseException(IllegalArgumentException("missing video id"))
     }
 
-    private fun fetchVideoByBvid(bvid: String): BilibiliVideo = parseVideo(
-        requestApi("/x/web-interface/view", mapOf("bvid" to bvid), BILIBILI_WEB_BASE)
-    )
+    private suspend fun fetchVideoByBvid(bvid: String): BilibiliVideo {
+        getCachedVideo(bvid)?.let { return it }
+        val video = parseVideo(
+            requestApi("/x/web-interface/view", mapOf("bvid" to bvid), BILIBILI_WEB_BASE, useWbi = false)
+        )
+        cacheVideo(video)
+        return video
+    }
 
-    private fun fetchVideoByAid(aid: Long): BilibiliVideo = parseVideo(
-        requestApi("/x/web-interface/view", mapOf("aid" to aid.toString()), BILIBILI_WEB_BASE)
-    )
+    private suspend fun fetchVideoByAid(aid: Long): BilibiliVideo {
+        val video = parseVideo(
+            requestApi("/x/web-interface/view", mapOf("aid" to aid.toString()), BILIBILI_WEB_BASE, useWbi = false)
+        )
+        cacheVideo(video)
+        return video
+    }
+
+    private fun getCachedVideo(bvid: String): BilibiliVideo? {
+        val now = clockMs()
+        synchronized(videoCacheLock) {
+            val cached = videoCache[bvid] ?: return null
+            if (now >= cached.expiresAtMs) {
+                videoCache.remove(bvid)
+                return null
+            }
+            return cached.video
+        }
+    }
+
+    private fun cacheVideo(video: BilibiliVideo) {
+        val expiresAtMs = clockMs() + VIDEO_CACHE_TTL_MS
+        synchronized(videoCacheLock) {
+            videoCache[video.bvid] = CachedVideoEntry(video, expiresAtMs)
+        }
+    }
+
+    private fun getCachedSearchPage(key: SearchCacheKey): CachedSearchPage? {
+        val now = clockMs()
+        synchronized(searchCacheLock) {
+            val cached = searchCache[key] ?: return null
+            if (now >= cached.expiresAtMs) {
+                searchCache.remove(key)
+                return null
+            }
+            return cached
+        }
+    }
+
+    private fun cacheSearchPage(key: SearchCacheKey, rows: List<SelectionEntry>, total: Int) {
+        val expiresAtMs = clockMs() + SEARCH_CACHE_TTL_MS
+        synchronized(searchCacheLock) {
+            searchCache[key] = CachedSearchPage(rows, total, expiresAtMs)
+        }
+    }
+
+    private suspend fun paceSearchRequest() {
+        val minInterval = searchMinIntervalMs
+        if (minInterval <= 0L) return
+        val waitMs = searchPaceMutex.withLock {
+            val now = clockMs()
+            val delayMs = (nextAllowedSearchAtMs - now).coerceAtLeast(0L)
+            nextAllowedSearchAtMs = maxOf(now, nextAllowedSearchAtMs) + minInterval
+            delayMs
+        }
+        if (waitMs > 0L) {
+            delay(waitMs)
+        }
+    }
 
     private fun parseVideo(data: JsonObject): BilibiliVideo {
         val bvid = data.string("bvid")?.takeIf { BVID_PATTERN.matches(it) }
@@ -505,8 +727,8 @@ class BilibiliSource(
                 ?: emptyList()
         }
         val rights = data["rights"] as? JsonObject
-        val paid = rights?.flag("pay", "arc_pay", "vip") == true ||
-            data.flag("is_upower_exclusive", "is_chargeable_season", "need_login", "is_login_required")
+        val paid = rights?.flag("pay", "arc_pay", "ugc_pay", "vip") == true ||
+            data.flag("is_upower_exclusive", "is_upower_preview", "is_chargeable_season", "need_login", "is_login_required")
         return BilibiliVideo(
             bvid = bvid,
             title = title,
@@ -518,12 +740,66 @@ class BilibiliSource(
         )
     }
 
-    private fun requestApi(path: String, params: Map<String, String>, referer: String): JsonObject {
-        val uri = URI.create("$API_BASE$path?${params.entries.joinToString("&") { (key, value) -> "${encode(key)}=${encode(value)}" }}")
+    private suspend fun requestApi(
+        path: String,
+        params: Map<String, String>,
+        referer: String,
+        useWbi: Boolean,
+    ): JsonObject {
+        ensureAnonymousCookies()
+        return try {
+            requestApiOnce(path, params, referer, useWbi)
+        } catch (apiError: BilibiliApiException) {
+            if (useWbi && apiError.code in WBI_RETRY_ERROR_CODES && refreshWbiKeys(force = true)) {
+                requestApiOnce(path, params, referer, useWbi = true)
+            } else {
+                throw apiError
+            }
+        }
+    }
+
+    private suspend fun requestApiOnce(
+        path: String,
+        params: Map<String, String>,
+        referer: String,
+        useWbi: Boolean,
+    ): JsonObject {
+        val effectiveParams = if (useWbi) {
+            if (!isWbiKeyValid(clockMs())) {
+                refreshWbiKeys(force = false)
+            }
+            val img = wbiImgKey
+            val sub = wbiSubKey
+            if (!img.isNullOrBlank() && !sub.isNullOrBlank()) {
+                BilibiliWbiSigner.sign(params, img, sub, clockMs() / 1_000L)
+            } else {
+                params
+            }
+        } else {
+            params
+        }
+        val root = sendJsonGet(path, effectiveParams, referer)
+        val code = root.int("code") ?: throw SourceException(badResponseMessage())
+        if (code != 0) throw BilibiliApiException(code, root.string("message").orEmpty())
+        return root["data"] as? JsonObject ?: throw SourceException(badResponseMessage())
+    }
+
+    private suspend fun sendJsonGet(
+        path: String,
+        params: Map<String, String>,
+        referer: String,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val querySuffix = if (params.isEmpty()) {
+            ""
+        } else {
+            "?" + params.entries.joinToString("&") { (key, value) -> "${encode(key)}=${encode(value)}" }
+        }
+        val uri = URI.create("$apiBase$path$querySuffix")
         val request = HttpRequest.newBuilder(uri)
             .timeout(Duration.ofSeconds(20))
             .header("Accept", "application/json")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Origin", BILIBILI_WEB_BASE)
             .header("Referer", referer)
             .header("User-Agent", USER_AGENT)
             .GET()
@@ -538,9 +814,10 @@ class BilibiliSource(
         } catch (network: IOException) {
             throw SourceNetworkException(network)
         }
-        if (response.statusCode() !in 200..299) {
+        val statusCode = response.statusCode()
+        if (statusCode !in 200..299) {
             runCatching { response.body().close() }
-            if (response.statusCode() == 429) throw SourceRateLimitException()
+            if (statusCode == 412 || statusCode == 429) throw SourceRateLimitException()
             throw SourceNetworkException()
         }
         val body = try {
@@ -549,17 +826,109 @@ class BilibiliSource(
             throw SourceNetworkException(read)
         }
         if (body.size > MAX_RESPONSE_BYTES) throw SourceException(badResponseMessage())
-        val root = try {
+        try {
             JSON.parseToJsonElement(body.toString(StandardCharsets.UTF_8)).jsonObject
         } catch (parse: Exception) {
             throw BilibiliBadResponseException(parse)
         }
-        val code = root.int("code") ?: throw SourceException(badResponseMessage())
-        if (code != 0) throw BilibiliApiException(code, root.string("message").orEmpty())
-        return root["data"] as? JsonObject ?: throw SourceException(badResponseMessage())
     }
 
-    private fun followShortUrl(uri: URI): BilibiliVideoReference? {
+    private suspend fun ensureAnonymousCookies() {
+        val manager = cookieManager ?: return
+        if (spiInitialized || hasCookie(manager, "buvid3")) {
+            spiInitialized = true
+            return
+        }
+        val now = clockMs()
+        if (spiLastFailAtMs != 0L && now - spiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) return
+
+        spiMutex.withLock {
+            if (spiInitialized || hasCookie(manager, "buvid3")) {
+                spiInitialized = true
+                return
+            }
+            val lockedNow = clockMs()
+            if (spiLastFailAtMs != 0L && lockedNow - spiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) return
+
+            try {
+                val root = sendJsonGet("/x/frontend/finger/spi", emptyMap(), BILIBILI_WEB_BASE)
+                val data = root["data"] as? JsonObject
+                val b3 = data?.string("b_3").orEmpty()
+                val b4 = data?.string("b_4").orEmpty()
+                if (b3.isNotBlank()) {
+                    addCookie(manager, "buvid3", b3)
+                    if (b4.isNotBlank()) {
+                        addCookie(manager, "buvid4", b4)
+                    }
+                    if (!hasCookie(manager, "b_nut")) {
+                        addCookie(manager, "b_nut", (lockedNow / 1_000L).toString())
+                    }
+                    spiInitialized = true
+                    spiLastFailAtMs = 0L
+                } else {
+                    spiLastFailAtMs = clockMs()
+                }
+            } catch (_: Exception) {
+                spiLastFailAtMs = clockMs()
+            }
+        }
+    }
+
+    private suspend fun refreshWbiKeys(force: Boolean): Boolean = wbiMutex.withLock {
+        val now = clockMs()
+        if (!force && isWbiKeyValid(now)) return@withLock true
+        if (!force && wbiLastFailAtMs != 0L && now - wbiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
+            return@withLock false
+        }
+        return@withLock try {
+            // Anonymous /x/web-interface/nav returns code=-101 while still providing valid data.wbi_img keys.
+            val root = sendJsonGet("/x/web-interface/nav", emptyMap(), BILIBILI_WEB_BASE)
+            val wbiImg = (root["data"] as? JsonObject)?.get("wbi_img") as? JsonObject
+            val imgKey = wbiImg?.string("img_url")?.substringAfterLast('/')?.substringBefore('.').orEmpty()
+            val subKey = wbiImg?.string("sub_url")?.substringAfterLast('/')?.substringBefore('.').orEmpty()
+            if (imgKey.length >= 32 && subKey.length >= 32) {
+                wbiImgKey = imgKey
+                wbiSubKey = subKey
+                val fetchedAt = clockMs()
+                wbiFetchedAtMs = fetchedAt
+                wbiFetchedDayCst = cstEpochDay(fetchedAt)
+                wbiLastFailAtMs = 0L
+                true
+            } else {
+                wbiLastFailAtMs = clockMs()
+                false
+            }
+        } catch (_: Exception) {
+            wbiLastFailAtMs = clockMs()
+            false
+        }
+    }
+
+    private fun isWbiKeyValid(nowMs: Long): Boolean {
+        if (wbiImgKey.isNullOrBlank() || wbiSubKey.isNullOrBlank()) return false
+        if (nowMs - wbiFetchedAtMs >= WBI_KEY_TTL_MS) return false
+        return cstEpochDay(nowMs) == wbiFetchedDayCst
+    }
+
+    private fun cstEpochDay(epochMs: Long): Long = (epochMs + CST_OFFSET_MS) / MILLIS_PER_DAY
+
+    private fun addCookie(manager: CookieManager, name: String, value: String) {
+        manager.cookieStore.add(
+            cookieBaseUri,
+            HttpCookie(name, value).apply {
+                path = "/"
+                domain = cookieDomain
+                version = 0
+            },
+        )
+    }
+
+    private fun hasCookie(manager: CookieManager, name: String): Boolean =
+        manager.cookieStore.get(cookieBaseUri).any {
+            it.name.equals(name, ignoreCase = true) && it.value.isNotBlank()
+        }
+
+    private suspend fun followShortUrl(uri: URI): BilibiliVideoReference? = withContext(Dispatchers.IO) {
         var current = uri
         repeat(5) {
             val request = runCatching {
@@ -568,26 +937,26 @@ class BilibiliSource(
                     .header("User-Agent", USER_AGENT)
                     .GET()
                     .build()
-            }.getOrNull() ?: return null
+            }.getOrNull() ?: return@withContext null
             val response = try {
                 http.send(request, HttpResponse.BodyHandlers.discarding())
             } catch (interrupted: InterruptedException) {
                 Thread.currentThread().interrupt()
-                return null
+                return@withContext null
             } catch (_: IOException) {
-                return null
+                return@withContext null
             }
             if (response.statusCode() !in 300..399) {
-                return parseBilibiliIdentifier(current.toString())?.takeUnless { it.shortUrl == current }
+                return@withContext parseBilibiliIdentifier(current.toString())?.takeUnless { it.shortUrl == current }
             }
-            val location = response.headers().firstValue("location").orElse(null) ?: return null
-            val next = runCatching { current.resolve(location) }.getOrNull() ?: return null
-            val host = next.host?.lowercase(Locale.ROOT) ?: return null
-            if (next.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https")) return null
-            if (host != "b23.tv" && !isBilibiliHost(host)) return null
+            val location = response.headers().firstValue("location").orElse(null) ?: return@withContext null
+            val next = runCatching { current.resolve(location) }.getOrNull() ?: return@withContext null
+            val host = next.host?.lowercase(Locale.ROOT) ?: return@withContext null
+            if (next.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https")) return@withContext null
+            if (host != "b23.tv" && !isBilibiliHost(host)) return@withContext null
             current = next
         }
-        return null
+        null
     }
 
     private fun selectAudio(playData: JsonObject): JsonObject? {
@@ -608,6 +977,11 @@ class BilibiliSource(
             .maxWithOrNull(compareBy<Pair<JsonObject, Int>> { it.second }
                 .thenBy { it.first.long("bandwidth") ?: 0L }
                 .thenBy { it.first.long("id") ?: 0L })?.first
+    }
+
+    private fun selectDurlMediaUrl(playData: JsonObject): String? {
+        val durl = playData["durl"] as? JsonArray ?: return null
+        return durl.mapNotNull { it as? JsonObject }.firstNotNullOfOrNull(::mediaUrl)
     }
 
     internal fun loudnessFrom(playData: JsonObject): LoudnessInfo? {
@@ -716,9 +1090,15 @@ class BilibiliSource(
 
     private companion object {
         val RESTRICTED_API_CODES = setOf(-101, -102, -403, -10403, -6000, -62001)
-        const val USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+        const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
-        fun defaultHttpClient(): HttpClient = HttpClient.newBuilder()
+        fun newCookieManager(): CookieManager = CookieManager().apply {
+            setCookiePolicy(CookiePolicy.ACCEPT_ALL)
+        }
+
+        fun defaultHttpClient(cookieManager: CookieManager = newCookieManager()): HttpClient = HttpClient.newBuilder()
+            .cookieHandler(cookieManager)
             .connectTimeout(Duration.ofSeconds(15))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build()
