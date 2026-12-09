@@ -17,6 +17,7 @@ import java.net.CookiePolicy
 import java.net.InetSocketAddress
 import java.net.http.HttpClient
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -442,6 +443,62 @@ class BilibiliSourceTest {
             assertEquals("Item 10", first.entries.last().title)
             assertEquals("Item 11", second.entries.first().title)
             assertEquals("Item 20", second.entries.last().title)
+        }
+    }
+
+    @Test
+    fun immutablePageCacheHandlesShortPage1JumpWithoutBackfillAndReportsErrorsAfterDuplicatePage() {
+        val requestedPages = CopyOnWriteArrayList<Int>()
+        val page1Json = (1..19).joinToString(",") { idx ->
+            """{"bvid":"BV16JKGegA%02d","title":"Short $idx","author":"Up","mid":1,"duration":"3:00"}""".format(idx)
+        }
+        val page3Json = (41..60).joinToString(",") { idx ->
+            """{"bvid":"BV16JKGegC%02d","title":"Jump $idx","author":"Up","mid":1,"duration":"3:00"}""".format(idx)
+        }
+        withMockServer(
+            handler = { path, query, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> 200 to """{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"""
+                    "/x/web-interface/nav" -> 200 to """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/${"a".repeat(32)}.png","sub_url":"https://i0.hdslb.com/bfs/wbi/${"b".repeat(32)}.png"}}}"""
+                    "/x/web-interface/wbi/search/type" -> {
+                        val page = Regex("page=(\\d+)").find(query)?.groupValues?.get(1)?.toInt() ?: 1
+                        requestedPages += page
+                        when (page) {
+                            1 -> 200 to """{"code":0,"data":{"numResults":100,"numPages":5,"result":[$page1Json]}}"""
+                            // Return duplicate page 1 entries on page 2, then 500 on page 3 when testing duplicate+error.
+                            2 -> if (query.contains("keyword=duperr")) {
+                                200 to """{"code":0,"data":{"numResults":100,"numPages":5,"result":[$page1Json]}}"""
+                            } else {
+                                200 to """{"code":0,"data":{"numResults":100,"numPages":5,"result":[$page3Json]}}"""
+                            }
+                            3 -> if (query.contains("keyword=duperr")) {
+                                500 to "boom"
+                            } else {
+                                200 to """{"code":0,"data":{"numResults":100,"numPages":5,"result":[$page3Json]}}"""
+                            }
+                            else -> 200 to """{"code":0,"data":{"numResults":100,"numPages":5,"result":[]}}"""
+                        }
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, _ ->
+            // Page 1 returns 19 entries; jumping directly to offset=40 must fetch page 3 without back-filling page 2,
+            // and must keep cached page 1 intact.
+            val p1 = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("jump", limit = 20, offset = 0))).value
+            assertEquals(19, p1.entries.size)
+            val pJump = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("jump", limit = 20, offset = 40))).value
+            assertEquals(20, pJump.entries.size)
+            assertEquals(listOf(1, 3), requestedPages.toList(), "jump to offset=40 must not back-fill missing page 2")
+            // Re-reading offset=0 still hits cached page 1 without fetching upstream again.
+            val p1Again = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("jump", limit = 20, offset = 0))).value
+            assertEquals(19, p1Again.entries.size)
+            assertEquals(listOf(1, 3), requestedPages.toList())
+
+            // Duplicate page 2 followed by HTTP 500 on page 3 must surface UserResult.Error instead of empty hasMore=false.
+            assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("duperr", limit = 20, offset = 0)))
+            val err = source.search(SearchQuery("duperr", limit = 20, offset = 19))
+            assertIs<UserResult.Error>(err)
         }
     }
 }

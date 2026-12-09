@@ -1,8 +1,12 @@
 package org.lolicode.moemusic.bilibili
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -40,6 +44,7 @@ import org.lolicode.moemusic.api.model.SelectionEntry
 import org.lolicode.moemusic.api.model.SelectionEntryKind
 import org.lolicode.moemusic.api.model.SelectionResolveResult
 import org.lolicode.moemusic.api.model.TrackInfo
+import java.io.Closeable
 import java.io.IOException
 import java.net.CookieManager
 import java.net.CookiePolicy
@@ -54,6 +59,11 @@ import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Locale
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val DEFAULT_API_BASE = "https://api.bilibili.com"
 private const val BILIBILI_WEB_BASE = "https://www.bilibili.com"
@@ -73,7 +83,7 @@ private const val CST_OFFSET_MS = 8L * 60L * 60L * 1000L
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
 private const val VIDEO_CACHE_MAX_ENTRIES = 256
 private const val VIDEO_CACHE_TTL_MS = 30L * 60L * 1000L
-private const val SEARCH_CACHE_MAX_ENTRIES = 64
+private const val SEARCH_CACHE_MAX_ENTRIES = 128
 private const val SEARCH_CACHE_TTL_MS = 3L * 60L * 1000L
 private const val DEFAULT_SEARCH_MIN_INTERVAL_MS = 1_500L
 private const val DEFAULT_FAVORITE_PAGE_DELAY_MS = 400L
@@ -230,16 +240,56 @@ private data class CachedVideoEntry(
     val expiresAtMs: Long,
 )
 
-private data class CachedSearchStream(
-    val baseOffset: Int,
-    val entries: MutableList<SelectionEntry>,
-    val seenIds: MutableSet<String>,
-    var lastFetchedPage: Int,
-    var pageCount: Int?,
-    var reportedTotal: Int,
-    var exhausted: Boolean,
+private data class SearchPageKey(
+    val keyword: String,
+    val page: Int,
+)
+
+private data class CachedSearchPage(
+    val entries: List<SelectionEntry>,
+    val effectiveTotal: Int,
+    val pageCount: Int?,
     val expiresAtMs: Long,
 )
+
+private class SearchPageSingleflight {
+    private val inFlight = ConcurrentHashMap<SearchPageKey, CompletableDeferred<CachedSearchPage>>()
+
+    suspend fun execute(key: SearchPageKey, block: suspend () -> CachedSearchPage): CachedSearchPage {
+        while (true) {
+            val existing = inFlight[key]
+            if (existing != null) {
+                return try {
+                    existing.await()
+                } catch (e: CancellationException) {
+                    if (currentCoroutineContext().isActive) continue
+                    throw e
+                }
+            }
+            val created = CompletableDeferred<CachedSearchPage>()
+            if (inFlight.putIfAbsent(key, created) != null) continue
+            return try {
+                val value = block()
+                created.complete(value)
+                value
+            } catch (t: Throwable) {
+                inFlight.remove(key, created)
+                created.completeExceptionally(t)
+                throw t
+            } finally {
+                inFlight.remove(key, created)
+            }
+        }
+    }
+}
+
+private sealed interface ApiAttempt {
+    data class Success(val data: JsonObject) : ApiAttempt
+    data class ApiError(
+        val error: BilibiliApiException,
+        val signedKeyGeneration: Long?,
+    ) : ApiAttempt
+}
 
 private data class WbiKeyState(
     val imgKey: String,
@@ -347,10 +397,11 @@ class BilibiliSource internal constructor(
     }
 
     private val searchCacheLock = Any()
-    private val searchCache = object : LinkedHashMap<String, CachedSearchStream>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedSearchStream>?): Boolean =
+    private val searchPageCache = object : LinkedHashMap<SearchPageKey, CachedSearchPage>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchPageKey, CachedSearchPage>?): Boolean =
             size > SEARCH_CACHE_MAX_ENTRIES
     }
+    private val searchPageSingleflight = SearchPageSingleflight()
 
     override val id: String = BilibiliPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.bilibili")
@@ -371,123 +422,186 @@ class BilibiliSource internal constructor(
         val offset = query.offset.coerceAtLeast(0)
         val cacheKey = text.lowercase(Locale.ROOT)
 
-        var stream = getCachedSearchStream(cacheKey)?.takeIf { cached ->
-            synchronized(searchCacheLock) {
-                offset >= cached.baseOffset && offset <= cached.baseOffset + cached.entries.size
+        // Attempt contiguous read-only prefix projection from page 1 using immutable cached pages.
+        // Only use prefix projection when all pages covering [0, offset) are present (or already exhausted),
+        // so an expired/evicted prefix page never triggers back-filling old pages.
+        val prefixEntries = mutableListOf<SelectionEntry>()
+        val prefixSeenIds = HashSet<String>()
+        var prefixPage = 1
+        var prefixLastPage = 0
+        var prefixPageCount: Int? = null
+        var prefixReportedTotal = 0
+        var prefixExhausted = false
+        while (offset == 0 || prefixEntries.size < offset) {
+            val cached = getCachedSearchPage(cacheKey, prefixPage) ?: break
+            prefixLastPage = prefixPage
+            cached.pageCount?.let { prefixPageCount = it }
+            if (cached.effectiveTotal > prefixReportedTotal) {
+                prefixReportedTotal = cached.effectiveTotal
             }
+            if (cached.entries.isEmpty()) {
+                prefixExhausted = true
+                break
+            }
+            for (entry in cached.entries) {
+                if (prefixSeenIds.add(entry.selectionId)) {
+                    prefixEntries.add(entry)
+                }
+            }
+            val knownCount = prefixPageCount
+            if (knownCount != null) {
+                if (prefixPage >= knownCount) {
+                    prefixExhausted = true
+                    break
+                }
+            } else if (prefixEntries.size >= prefixReportedTotal) {
+                prefixExhausted = true
+                break
+            }
+            prefixPage += 1
         }
-        if (stream == null) {
-            val startPage = (offset / SEARCH_PAGE_SIZE) + 1
-            stream = CachedSearchStream(
-                baseOffset = (startPage - 1) * SEARCH_PAGE_SIZE,
-                entries = mutableListOf(),
-                seenIds = HashSet(),
-                lastFetchedPage = startPage - 1,
-                pageCount = null,
-                reportedTotal = 0,
-                exhausted = false,
-                expiresAtMs = clockMs() + SEARCH_CACHE_TTL_MS,
-            )
+
+        val usePrefixProjection = offset == 0 || prefixEntries.size >= offset || prefixExhausted
+        val baseOffset: Int
+        val assembled: MutableList<SelectionEntry>
+        val seenIds: MutableSet<String>
+        var nextPage: Int
+        var lastFetchedPage: Int
+        var knownPageCount: Int?
+        var reportedTotal: Int
+        var exhausted: Boolean
+        if (usePrefixProjection) {
+            baseOffset = 0
+            assembled = prefixEntries
+            seenIds = prefixSeenIds
+            nextPage = prefixLastPage + 1
+            lastFetchedPage = prefixLastPage
+            knownPageCount = prefixPageCount
+            reportedTotal = prefixReportedTotal
+            exhausted = prefixExhausted
+        } else {
+            val jumpStartPage = (offset / SEARCH_PAGE_SIZE) + 1
+            baseOffset = (jumpStartPage - 1) * SEARCH_PAGE_SIZE
+            assembled = mutableListOf()
+            seenIds = HashSet()
+            nextPage = jumpStartPage
+            lastFetchedPage = jumpStartPage - 1
+            knownPageCount = null
+            reportedTotal = 0
+            exhausted = false
         }
 
         val targetEnd = offset + limit
         var fetchesThisCall = 0
         try {
-            while (true) {
-                val nextPage = synchronized(searchCacheLock) {
-                    val availableEnd = stream.baseOffset + stream.entries.size
-                    if (stream.exhausted ||
-                        availableEnd >= targetEnd ||
-                        fetchesThisCall >= MAX_UPSTREAM_PAGES_PER_SEARCH_CALL
-                    ) {
-                        return@synchronized null
-                    }
-                    // Avoid eagerly fetching the next upstream page on a full-size page request
-                    // when the cached stream already has entries starting at `offset` (e.g. page 1
-                    // returned 19 valid videos); the next request at `offset = 19` fetches page 2.
-                    if (availableEnd > offset && limit >= SEARCH_PAGE_SIZE) {
-                        return@synchronized null
-                    }
-                    stream.lastFetchedPage + 1
-                } ?: break
-                paceSearchRequest()
-                val data = requestApi(
-                    path = "/x/web-interface/wbi/search/type",
-                    params = mapOf(
-                        "search_type" to "video",
-                        "keyword" to text,
-                        "page" to nextPage.toString(),
-                    ),
-                    referer = BILIBILI_WEB_BASE,
-                    useWbi = true,
-                )
-                fetchesThisCall += 1
-                val pageRows = (data["result"] as? JsonArray).orEmpty().mapNotNull(::searchEntry)
-                val reportedTotal = data.long("numResults")?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt()
-                val pageCount = data.int("numPages")?.takeIf { it > 0 }
-                val pageBaseOffset = (nextPage - 1) * SEARCH_PAGE_SIZE
-                val effectivePageTotal = reportedTotal ?: if (pageCount != null && pageCount > nextPage) {
-                    maxOf(pageBaseOffset + pageRows.size, SEARCH_PAGE_SIZE * pageCount)
+            while (!exhausted && baseOffset + assembled.size < targetEnd) {
+                val cachedPage = getCachedSearchPage(cacheKey, nextPage)
+                val pageData = if (cachedPage != null) {
+                    cachedPage
                 } else {
-                    pageBaseOffset + pageRows.size
+                    if (fetchesThisCall >= MAX_UPSTREAM_PAGES_PER_SEARCH_CALL) break
+                    // Avoid eagerly fetching the next upstream page on a full-size page request when
+                    // entries starting at `offset` are already available (e.g. page 1 had 19 videos).
+                    if (baseOffset + assembled.size > offset && limit >= SEARCH_PAGE_SIZE) break
+                    val fetched = fetchAndCacheSearchPage(cacheKey, text, nextPage)
+                    fetchesThisCall += 1
+                    fetched
                 }
-                synchronized(searchCacheLock) {
-                    stream.lastFetchedPage = nextPage
-                    pageCount?.let { stream.pageCount = it }
-                    if (effectivePageTotal > stream.reportedTotal) {
-                        stream.reportedTotal = effectivePageTotal
-                    }
-                    if (pageRows.isEmpty()) {
-                        stream.exhausted = true
-                    } else {
-                        for (row in pageRows) {
-                            if (stream.seenIds.add(row.selectionId)) {
-                                stream.entries.add(row)
-                            }
-                        }
-                        val knownPageCount = stream.pageCount
-                        if (knownPageCount != null) {
-                            if (nextPage >= knownPageCount) {
-                                stream.exhausted = true
-                            }
-                        } else if (stream.baseOffset + stream.entries.size >= stream.reportedTotal) {
-                            stream.exhausted = true
+
+                lastFetchedPage = nextPage
+                pageData.pageCount?.let { knownPageCount = it }
+                if (pageData.effectiveTotal > reportedTotal) {
+                    reportedTotal = pageData.effectiveTotal
+                }
+                if (pageData.entries.isEmpty()) {
+                    exhausted = true
+                } else {
+                    for (row in pageData.entries) {
+                        if (seenIds.add(row.selectionId)) {
+                            assembled.add(row)
                         }
                     }
-                    searchCache[cacheKey] = stream
+                    val pageLimit = knownPageCount
+                    if (pageLimit != null) {
+                        if (nextPage >= pageLimit) {
+                            exhausted = true
+                        }
+                    } else if (baseOffset + assembled.size >= reportedTotal) {
+                        exhausted = true
+                    }
                 }
+                nextPage += 1
             }
         } catch (e: CancellationException) {
             throw e
         } catch (failure: Exception) {
-            if (fetchesThisCall == 0 || playbackException(failure) is SourceRateLimitException) {
+            if (baseOffset + assembled.size <= offset || playbackException(failure) is SourceRateLimitException) {
                 return UserResult.Error(userMessage(failure, "error.moemusic.bilibili.search_failed"))
             }
         }
 
-        val (rows, hasMorePages, effectiveTotal) = synchronized(searchCacheLock) {
-            val localOffset = (offset - stream.baseOffset).coerceAtLeast(0)
-            val pageRows = stream.entries.drop(localOffset).take(limit)
-            val hasMoreCached = localOffset + pageRows.size < stream.entries.size
-            val knownPageCount = stream.pageCount
-            val hasMoreUpstream = !stream.exhausted && (
-                (knownPageCount != null && stream.lastFetchedPage < knownPageCount) ||
-                    (offset + pageRows.size < stream.reportedTotal)
-                )
-            val more = pageRows.isNotEmpty() && (hasMoreCached || hasMoreUpstream)
-            val total = if (!more) {
-                offset + pageRows.size
-            } else {
-                val pageCountEstimate = knownPageCount?.let { it * SEARCH_PAGE_SIZE } ?: 0
-                maxOf(stream.reportedTotal, pageCountEstimate, offset + pageRows.size + 1)
-            }
-            Triple(pageRows, more, total)
+        val localOffset = (offset - baseOffset).coerceAtLeast(0)
+        val rows = assembled.drop(localOffset).take(limit)
+        val hasMoreCached = localOffset + rows.size < assembled.size
+        val hasMoreUpstream = !exhausted && (
+            (knownPageCount != null && lastFetchedPage < knownPageCount) ||
+                (offset + rows.size < reportedTotal)
+            )
+        val more = rows.isNotEmpty() && (hasMoreCached || hasMoreUpstream)
+        // Core SearchServiceImpl derives hasMore strictly from `offset + entries.size < total`,
+        // so clamp total to `offset + rows.size` whenever this page exhausts results.
+        val effectiveTotal = if (!more) {
+            offset + rows.size
+        } else {
+            val pageCountEstimate = knownPageCount?.let { it * SEARCH_PAGE_SIZE } ?: 0
+            maxOf(reportedTotal, pageCountEstimate, offset + rows.size + 1)
         }
         return UserResult.Success(
             SearchResult(rows, id, effectiveTotal) {
-                hasMore = hasMorePages
+                hasMore = more
             }
         )
+    }
+
+    private suspend fun fetchAndCacheSearchPage(
+        cacheKey: String,
+        keyword: String,
+        page: Int,
+    ): CachedSearchPage {
+        val pageKey = SearchPageKey(cacheKey, page)
+        return searchPageSingleflight.execute(pageKey) {
+            getCachedSearchPage(cacheKey, page)?.let { return@execute it }
+            paceSearchRequest()
+            val data = requestApi(
+                path = "/x/web-interface/wbi/search/type",
+                params = mapOf(
+                    "search_type" to "video",
+                    "keyword" to keyword,
+                    "page" to page.toString(),
+                ),
+                referer = BILIBILI_WEB_BASE,
+                useWbi = true,
+            )
+            val pageRows = (data["result"] as? JsonArray).orEmpty().mapNotNull(::searchEntry)
+            val reportedTotal = data.long("numResults")?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt()
+            val pageCount = data.int("numPages")?.takeIf { it > 0 }
+            val pageBaseOffset = (page - 1) * SEARCH_PAGE_SIZE
+            val effectivePageTotal = reportedTotal ?: if (pageCount != null && pageCount > page) {
+                maxOf(pageBaseOffset + pageRows.size, SEARCH_PAGE_SIZE * pageCount)
+            } else {
+                pageBaseOffset + pageRows.size
+            }
+            val cached = CachedSearchPage(
+                entries = pageRows,
+                effectiveTotal = effectivePageTotal,
+                pageCount = pageCount,
+                expiresAtMs = clockMs() + SEARCH_CACHE_TTL_MS,
+            )
+            synchronized(searchCacheLock) {
+                searchPageCache[pageKey] = cached
+            }
+            cached
+        }
     }
 
     override suspend fun resolveIdentifier(
@@ -788,12 +902,13 @@ class BilibiliSource internal constructor(
         }
     }
 
-    private fun getCachedSearchStream(key: String): CachedSearchStream? {
+    private fun getCachedSearchPage(cacheKey: String, page: Int): CachedSearchPage? {
         val now = clockMs()
+        val key = SearchPageKey(cacheKey, page)
         synchronized(searchCacheLock) {
-            val cached = searchCache[key] ?: return null
+            val cached = searchPageCache[key] ?: return null
             if (now >= cached.expiresAtMs) {
-                searchCache.remove(key)
+                searchPageCache.remove(key)
                 return null
             }
             return cached
@@ -854,6 +969,31 @@ class BilibiliSource internal constructor(
         )
     }
 
+    private suspend fun <T> sendAsyncCancellable(
+        request: HttpRequest,
+        bodyHandler: HttpResponse.BodyHandler<T>,
+    ): HttpResponse<T> = suspendCancellableCoroutine { cont ->
+        val future = http.sendAsync(request, bodyHandler)
+        cont.invokeOnCancellation {
+            future.cancel(true)
+        }
+        future.whenComplete { response, error ->
+            if (!cont.isActive) {
+                (response?.body() as? Closeable)?.let { body -> runCatching { body.close() } }
+                return@whenComplete
+            }
+            if (error != null) {
+                val unwrapped = when (error) {
+                    is CompletionException, is ExecutionException -> error.cause ?: error
+                    else -> error
+                }
+                cont.resumeWithException(unwrapped)
+            } else {
+                cont.resume(response)
+            }
+        }
+    }
+
     private suspend fun requestApi(
         path: String,
         params: Map<String, String>,
@@ -861,21 +1001,21 @@ class BilibiliSource internal constructor(
         useWbi: Boolean,
     ): JsonObject {
         ensureAnonymousCookies()
-        if (useWbi && !isWbiKeyValid(wbiState, clockMs())) {
-            refreshWbiKeys(force = false)
-        }
-        val firstSignedGeneration = if (useWbi) wbiState?.generation else null
-        return try {
-            requestApiOnce(path, params, referer, useWbi).first
-        } catch (apiError: BilibiliApiException) {
-            if (useWbi &&
-                firstSignedGeneration != null &&
-                apiError.code in WBI_RETRY_ERROR_CODES &&
-                refreshWbiKeys(force = true, failedKeyGeneration = firstSignedGeneration)
-            ) {
-                requestApiOnce(path, params, referer, useWbi = true).first
-            } else {
-                throw apiError
+        return when (val first = requestApiOnce(path, params, referer, useWbi)) {
+            is ApiAttempt.Success -> first.data
+            is ApiAttempt.ApiError -> {
+                if (useWbi &&
+                    first.signedKeyGeneration != null &&
+                    first.error.code in WBI_RETRY_ERROR_CODES &&
+                    refreshWbiKeys(force = true, failedKeyGeneration = first.signedKeyGeneration)
+                ) {
+                    when (val retry = requestApiOnce(path, params, referer, useWbi = true)) {
+                        is ApiAttempt.Success -> retry.data
+                        is ApiAttempt.ApiError -> throw retry.error
+                    }
+                } else {
+                    throw first.error
+                }
             }
         }
     }
@@ -885,7 +1025,7 @@ class BilibiliSource internal constructor(
         params: Map<String, String>,
         referer: String,
         useWbi: Boolean,
-    ): Pair<JsonObject, Long?> {
+    ): ApiAttempt {
         var signedGeneration: Long? = null
         val effectiveParams = if (useWbi) {
             val now = clockMs()
@@ -895,7 +1035,7 @@ class BilibiliSource internal constructor(
                 currentWbi = wbiState
             }
             if (currentWbi == null) {
-                throw BilibiliApiException(-352, "WBI keys unavailable")
+                return ApiAttempt.ApiError(BilibiliApiException(-352, "WBI keys unavailable"), null)
             }
             signedGeneration = currentWbi.generation
             BilibiliWbiSigner.sign(params, currentWbi.imgKey, currentWbi.subKey, clockMs() / 1_000L)
@@ -904,9 +1044,14 @@ class BilibiliSource internal constructor(
         }
         val root = sendJsonGet(path, effectiveParams, referer)
         val code = root.int("code") ?: throw SourceException(badResponseMessage())
-        if (code != 0) throw BilibiliApiException(code, root.string("message").orEmpty())
+        if (code != 0) {
+            return ApiAttempt.ApiError(
+                BilibiliApiException(code, root.string("message").orEmpty()),
+                signedGeneration,
+            )
+        }
         val data = root["data"] as? JsonObject ?: throw SourceException(badResponseMessage())
-        return data to signedGeneration
+        return ApiAttempt.Success(data)
     }
 
     private suspend fun sendJsonGet(
@@ -930,7 +1075,9 @@ class BilibiliSource internal constructor(
             .GET()
             .build()
         val response = try {
-            http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            sendAsyncCancellable(request, HttpResponse.BodyHandlers.ofInputStream())
+        } catch (e: CancellationException) {
+            throw e
         } catch (timeout: HttpTimeoutException) {
             throw SourceTimeoutException(timeout)
         } catch (interrupted: InterruptedException) {
@@ -1118,7 +1265,9 @@ class BilibiliSource internal constructor(
                     .build()
             }.getOrNull() ?: return@withContext null
             val response = try {
-                http.send(request, HttpResponse.BodyHandlers.discarding())
+                sendAsyncCancellable(request, HttpResponse.BodyHandlers.discarding())
+            } catch (e: CancellationException) {
+                throw e
             } catch (interrupted: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return@withContext null
