@@ -374,10 +374,74 @@ class BilibiliSourceTest {
             val searchResult = emptySearch.value
             assertTrue(searchResult.entries.isEmpty())
             assertFalse(searchResult.hasMore, "empty upstream search page must not claim hasMore=true")
+            assertEquals(200, searchResult.total, "empty page must clamp total to offset so core sees hasMore=false")
 
             val tracks = source.getAutoplayTracks()
             assertEquals(1, tracks.size, "transient error on page 2 should preserve page 1 tracks")
             assertEquals("BV16JKGegE8t:12345", tracks.single().id)
+        }
+    }
+
+    @Test
+    fun spiBackoffFailsFastAndSearchSlicesFixed20ItemPagesWithoutSkipping() {
+        val spiCalls = AtomicInteger(0)
+        val navCalls = AtomicInteger(0)
+        val searchCalls = AtomicInteger(0)
+
+        withMockServer(
+            handler = { path, _, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> {
+                        spiCalls.incrementAndGet()
+                        412 to "blocked"
+                    }
+                    "/x/web-interface/nav" -> {
+                        navCalls.incrementAndGet()
+                        200 to "{}"
+                    }
+                    "/x/web-interface/wbi/search/type" -> {
+                        searchCalls.incrementAndGet()
+                        200 to "{}"
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, _ ->
+            val first = assertIs<UserResult.Error>(source.search(SearchQuery("a")))
+            val second = assertIs<UserResult.Error>(source.search(SearchQuery("b")))
+            assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), first.message)
+            assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), second.message)
+            assertEquals(1, spiCalls.get())
+            assertEquals(0, navCalls.get())
+            assertEquals(0, searchCalls.get(), "follow-up search during /spi 412 backoff must fail fast")
+        }
+
+        // Fixed 20-item page slicing: limit=10 offset=0 and offset=10 must share page 1 without skipping 11..20.
+        searchCalls.set(0)
+        val page1Json = (1..20).joinToString(",") { idx ->
+            """{"bvid":"BV16JKGegA%02d","title":"Item $idx","author":"Up","mid":1,"duration":"3:00"}""".format(idx)
+        }
+        withMockServer(
+            handler = { path, query, _, _ ->
+                when (path) {
+                    "/x/frontend/finger/spi" -> 200 to """{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"""
+                    "/x/web-interface/nav" -> 200 to """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/${"a".repeat(32)}.png","sub_url":"https://i0.hdslb.com/bfs/wbi/${"b".repeat(32)}.png"}}}"""
+                    "/x/web-interface/wbi/search/type" -> {
+                        searchCalls.incrementAndGet()
+                        assertTrue(query.contains("page=1"))
+                        200 to """{"code":0,"data":{"numResults":40,"numPages":2,"result":[$page1Json]}}"""
+                    }
+                    else -> 404 to "{}"
+                }
+            },
+        ) { source, _ ->
+            val first = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("slice", limit = 10, offset = 0))).value
+            val second = assertIs<UserResult.Success<SearchResult>>(source.search(SearchQuery("slice", limit = 10, offset = 10))).value
+            assertEquals(1, searchCalls.get(), "both 10-item slices should come from cached 20-item page 1")
+            assertEquals("Item 1", first.entries.first().title)
+            assertEquals("Item 10", first.entries.last().title)
+            assertEquals("Item 11", second.entries.first().title)
+            assertEquals("Item 20", second.entries.last().title)
         }
     }
 }

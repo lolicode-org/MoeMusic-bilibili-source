@@ -31,7 +31,9 @@ internal object BilibiliWbiSigner {
         val mixin = mixinKey(imgKey, subKey)
         val filtered = LinkedHashMap<String, String>(params.size + 2)
         params.forEach { (key, value) ->
-            filtered[key] = value.filterNot { it in "!'()*" }
+            if (key != "w_rid") {
+                filtered[key] = value.filterNot { it in "!'()*" }
+            }
         }
         filtered["wts"] = timestampSeconds.toString()
 
