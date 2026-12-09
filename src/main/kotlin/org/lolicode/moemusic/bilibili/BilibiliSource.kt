@@ -432,7 +432,7 @@ class BilibiliSource internal constructor(
         var prefixPageCount: Int? = null
         var prefixReportedTotal = 0
         var prefixExhausted = false
-        while (offset == 0 || prefixEntries.size < offset) {
+        while (prefixEntries.size < offset) {
             val cached = getCachedSearchPage(cacheKey, prefixPage) ?: break
             prefixLastPage = prefixPage
             cached.pageCount?.let { prefixPageCount = it }
