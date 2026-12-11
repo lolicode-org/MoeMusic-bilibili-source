@@ -43,6 +43,7 @@ import org.lolicode.moemusic.api.model.SearchResult
 import org.lolicode.moemusic.api.model.SelectionEntry
 import org.lolicode.moemusic.api.model.SelectionEntryKind
 import org.lolicode.moemusic.api.model.SelectionResolveResult
+import org.slf4j.LoggerFactory
 import org.lolicode.moemusic.api.model.TrackInfo
 import java.io.Closeable
 import java.io.IOException
@@ -306,6 +307,8 @@ private class BilibiliApiException(
 
 private class BilibiliBadResponseException(cause: Throwable) : RuntimeException(cause)
 
+private class BilibiliUpstreamException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
 /**
  * Anonymous Bilibili source. It intentionally has no login, account cookie, paid-video, or DRM path;
  * it uses only ephemeral anonymous session cookies (`buvid3`/`b_nut`) and anonymous WBI keys.
@@ -373,6 +376,9 @@ class BilibiliSource internal constructor(
     private var spiLastFailWasRateLimit: Boolean = false
 
     @Volatile
+    private var spiLastFailDetail: String? = null
+
+    @Volatile
     private var wbiState: WbiKeyState? = null
 
     @Volatile
@@ -380,6 +386,9 @@ class BilibiliSource internal constructor(
 
     @Volatile
     private var wbiLastFailWasRateLimit: Boolean = false
+
+    @Volatile
+    private var wbiLastFailDetail: String? = null
 
     @Volatile
     private var wbiLastForceRefreshAtMs: Long = Long.MIN_VALUE
@@ -536,6 +545,7 @@ class BilibiliSource internal constructor(
             throw e
         } catch (failure: Exception) {
             if (baseOffset + assembled.size <= offset || playbackException(failure) is SourceRateLimitException) {
+                logUpstreamFailure("search(keyword='$text')", failure)
                 return UserResult.Error(userMessage(failure, "error.moemusic.bilibili.search_failed"))
             }
         }
@@ -619,6 +629,7 @@ class BilibiliSource internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (failure: Exception) {
+                logUpstreamFailure("resolveIdentifier($input)", failure)
                 IdentifierResolutionResult.Blocked(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
             }
         }
@@ -637,6 +648,7 @@ class BilibiliSource internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (failure: Exception) {
+            logUpstreamFailure("resolveIdentifier($input)", failure)
             IdentifierResolutionResult.Blocked(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
     }
@@ -665,6 +677,7 @@ class BilibiliSource internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (failure: Exception) {
+            logUpstreamFailure("resolveSelection($selectionId)", failure)
             UserResult.Error(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
     }
@@ -677,6 +690,7 @@ class BilibiliSource internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (failure: Exception) {
+            logUpstreamFailure("getTrackInfo($trackId)", failure)
             UserResult.Error(userMessage(failure, "error.moemusic.bilibili.track_not_found"))
         }
     }
@@ -1089,8 +1103,10 @@ class BilibiliSource internal constructor(
         val statusCode = response.statusCode()
         if (statusCode !in 200..299) {
             runCatching { response.body().close() }
-            if (statusCode == 412 || statusCode == 429) throw SourceRateLimitException()
-            throw SourceNetworkException()
+            if (statusCode == 412 || statusCode == 429) {
+                throw SourceRateLimitException(BilibiliUpstreamException("Bilibili HTTP $statusCode on $path"))
+            }
+            throw SourceNetworkException(BilibiliUpstreamException("Bilibili HTTP $statusCode on $path"))
         }
         val body = try {
             response.body().use { it.readNBytes(MAX_RESPONSE_BYTES + 1) }
@@ -1113,7 +1129,11 @@ class BilibiliSource internal constructor(
         }
         val now = clockMs()
         if (spiLastFailAtMs != 0L && now - spiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
-            if (spiLastFailWasRateLimit) throw SourceRateLimitException()
+            if (spiLastFailWasRateLimit) {
+                throw SourceRateLimitException(
+                    BilibiliUpstreamException("Bilibili /spi backoff active: ${spiLastFailDetail ?: "rate-limited"}"),
+                )
+            }
             return
         }
 
@@ -1124,7 +1144,11 @@ class BilibiliSource internal constructor(
             }
             val lockedNow = clockMs()
             if (spiLastFailAtMs != 0L && lockedNow - spiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
-                if (spiLastFailWasRateLimit) throw SourceRateLimitException()
+                if (spiLastFailWasRateLimit) {
+                    throw SourceRateLimitException(
+                        BilibiliUpstreamException("Bilibili /spi backoff active: ${spiLastFailDetail ?: "rate-limited"}"),
+                    )
+                }
                 return
             }
 
@@ -1132,9 +1156,11 @@ class BilibiliSource internal constructor(
                 val root = sendJsonGet("/x/frontend/finger/spi", emptyMap(), BILIBILI_WEB_BASE)
                 val code = root.int("code")
                 if (code != null && code in RATE_LIMIT_API_CODES) {
+                    val detail = "Bilibili /x/frontend/finger/spi business code=$code msg='${root.string("message").orEmpty()}'"
                     spiLastFailAtMs = clockMs()
                     spiLastFailWasRateLimit = true
-                    throw SourceRateLimitException()
+                    spiLastFailDetail = detail
+                    throw SourceRateLimitException(BilibiliUpstreamException(detail))
                 }
                 val data = root["data"] as? JsonObject
                 val b3 = data?.string("b_3").orEmpty()
@@ -1150,19 +1176,23 @@ class BilibiliSource internal constructor(
                     spiInitialized = true
                     spiLastFailAtMs = 0L
                     spiLastFailWasRateLimit = false
+                    spiLastFailDetail = null
                 } else {
                     spiLastFailAtMs = clockMs()
                     spiLastFailWasRateLimit = false
+                    spiLastFailDetail = null
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SourceRateLimitException) {
                 spiLastFailAtMs = clockMs()
                 spiLastFailWasRateLimit = true
+                spiLastFailDetail = e.cause?.message ?: e.message
                 throw e
             } catch (_: Exception) {
                 spiLastFailAtMs = clockMs()
                 spiLastFailWasRateLimit = false
+                spiLastFailDetail = null
             }
         }
     }
@@ -1181,7 +1211,11 @@ class BilibiliSource internal constructor(
             return@withLock false
         }
         if (wbiLastFailAtMs != 0L && now - wbiLastFailAtMs < INIT_FAILURE_BACKOFF_MS) {
-            if (wbiLastFailWasRateLimit) throw SourceRateLimitException()
+            if (wbiLastFailWasRateLimit) {
+                throw SourceRateLimitException(
+                    BilibiliUpstreamException("Bilibili /nav WBI backoff active: ${wbiLastFailDetail ?: "rate-limited"}"),
+                )
+            }
             return@withLock false
         }
         return@withLock try {
@@ -1189,9 +1223,11 @@ class BilibiliSource internal constructor(
             val root = sendJsonGet("/x/web-interface/nav", emptyMap(), BILIBILI_WEB_BASE)
             val code = root.int("code")
             if (code != null && code in RATE_LIMIT_API_CODES) {
+                val detail = "Bilibili /x/web-interface/nav business code=$code msg='${root.string("message").orEmpty()}'"
                 wbiLastFailAtMs = clockMs()
                 wbiLastFailWasRateLimit = true
-                throw SourceRateLimitException()
+                wbiLastFailDetail = detail
+                throw SourceRateLimitException(BilibiliUpstreamException(detail))
             }
             val wbiImg = (root["data"] as? JsonObject)?.get("wbi_img") as? JsonObject
             val imgKey = wbiImg?.string("img_url")?.substringAfterLast('/')?.substringBefore('?')?.substringBefore('.').orEmpty()
@@ -1208,6 +1244,7 @@ class BilibiliSource internal constructor(
                 )
                 wbiLastFailAtMs = 0L
                 wbiLastFailWasRateLimit = false
+                wbiLastFailDetail = null
                 if (force) {
                     wbiLastForceRefreshAtMs = fetchedAt
                 }
@@ -1215,6 +1252,7 @@ class BilibiliSource internal constructor(
             } else {
                 wbiLastFailAtMs = clockMs()
                 wbiLastFailWasRateLimit = false
+                wbiLastFailDetail = null
                 false
             }
         } catch (e: CancellationException) {
@@ -1222,10 +1260,12 @@ class BilibiliSource internal constructor(
         } catch (e: SourceRateLimitException) {
             wbiLastFailAtMs = clockMs()
             wbiLastFailWasRateLimit = true
+            wbiLastFailDetail = e.cause?.message ?: e.message
             throw e
         } catch (_: Exception) {
             wbiLastFailAtMs = clockMs()
             wbiLastFailWasRateLimit = false
+            wbiLastFailDetail = null
             false
         }
     }
@@ -1276,7 +1316,9 @@ class BilibiliSource internal constructor(
             }
             val status = response.statusCode()
             if (status == 412 || status == 429) {
-                throw SourceRateLimitException()
+                throw SourceRateLimitException(
+                    BilibiliUpstreamException("Bilibili HTTP $status expanding short URL ${current.host}${current.path}"),
+                )
             }
             if (status !in 300..399) {
                 return@withContext parseBilibiliIdentifier(current.toString())?.takeUnless { it.shortUrl == current }
@@ -1365,6 +1407,11 @@ class BilibiliSource internal constructor(
         }
     }
 
+    private fun logUpstreamFailure(action: String, failure: Throwable) {
+        val detail = failure.cause?.message?.takeIf { it.isNotBlank() } ?: failure.message ?: failure.javaClass.simpleName
+        logger.warn("Bilibili {} failed: {} ({})", action, detail, failure.javaClass.simpleName)
+    }
+
     private fun playbackException(failure: Throwable): UserFacingException = when (failure) {
         is UserFacingException -> failure
         is BilibiliApiException -> when {
@@ -1421,6 +1468,7 @@ class BilibiliSource internal constructor(
         if (startsWith(prefix, ignoreCase = true)) substring(prefix.length) else this
 
     private companion object {
+        val logger = LoggerFactory.getLogger(BilibiliSource::class.java)
         val RESTRICTED_API_CODES = setOf(-101, -102, -403, -10403, -6000, -62001)
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"

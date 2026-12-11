@@ -262,9 +262,10 @@ class BilibiliSourceTest {
             }
 
             mode.set(1)
-            assertFailsWith<SourceRateLimitException> {
+            val httpRl = assertFailsWith<SourceRateLimitException> {
                 source.resolve(track)
             }
+            assertTrue(httpRl.cause?.message.orEmpty().contains("412"), "got: ${httpRl.cause?.message}")
         }
     }
 
@@ -297,9 +298,10 @@ class BilibiliSourceTest {
                 }
             },
         ) { source, now ->
-            assertFailsWith<SourceRateLimitException> {
+            val autoplayRl = assertFailsWith<SourceRateLimitException> {
                 source.getAutoplayTracks()
             }
+            assertTrue(autoplayRl.cause?.message.orEmpty().contains("-412"), "got: ${autoplayRl.cause?.message}")
 
             // First -403 force-refreshes /nav once and retries once.
             assertIs<UserResult.Error>(source.search(SearchQuery("bad apple ~mix")))
